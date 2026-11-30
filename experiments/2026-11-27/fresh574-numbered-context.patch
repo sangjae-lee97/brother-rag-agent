@@ -1,0 +1,148 @@
+--- a/app/generation.py
++++ b/app/generation.py
+@@ -316,8 +316,12 @@
+     return excerpts
+ 
+ _CLAUSE_SPLIT = re.compile(r"\s*(?:그리고|또한|및|,|와\s|과\s|하고\s|이랑\s|랑\s|\?)\s*")
++_NUMBERED = re.compile(r"[①-⑩]")
+ 
+ def _clause_parts(question):
++    numbered = _NUMBERED.split(question)
++    if len(numbered) >= 3:
++        return [part for part in numbered[1:] if part.strip()]
+     if os.getenv("TOK_CLAUSE_CLEAN", "1") != "1":
+         return [x.strip() for x in _CLAUSE_SPLIT.split(question) if x and len(x.strip()) >= 4]
+     # 모델 이름은 products 필터로 이미 반영된다. 'HL-L2464DW, DCP-L2605DW, …'를 쉼표로 자르면
+@@ -338,6 +342,8 @@
+         for p in (products or [None]):
+             hits += idx.search(part, products=[p] if p else None, k=3)
+         hits.sort(key=lambda h: -h["score"])
++        if _NUMBERED.search(question) and hits and hits[0]["chunk_id"] in have:
++            continue
+         for h in hits:
+             if h["chunk_id"] not in have and h["chunk_id"] in rows:
+                 extra.append(rows[h["chunk_id"]]); have.add(h["chunk_id"]); break
+@@ -362,6 +368,7 @@
+         return inputs
+     want = set(inputs.get("models") or [])
+     excerpts = []
++    prior_notes = {}
+     for e in inputs["excerpts"]:
+         e = dict(e)
+         hit = [m for m in e["models"] if m in want]
+@@ -371,6 +378,30 @@
+                 del e["models"]
+         if not e.get("title") or e["text"].startswith(e["title"]):
+             e.pop("title", None)
++        # Table entries separated by a black square are independent cause/action rows.
++        # Keep the complete matching rows, including their conditions and remedies.
++        table = e["text"].split("\n■ ")
++        if len(table) >= 5 and e["text"].startswith("■ ") and len(e["text"]) > 550:
++            from app.bm25 import tokenize
++            queries = _NUMBERED.split(inputs["question"])
++            if len(queries) == 1 or queries[0].strip():
++                queries[0] = _MODEL_MENTION.sub(" ", queries[0])
++            terms = [set(tokenize(q)) for q in queries if q.strip()]
++            tokens = [set(tokenize(row)) for row in table]
++            keep = set()
++            for query in terms:
++                scores = [sum(1 / sum(t in other for other in tokens) for t in query & row) for row in tokens]
++                if max(scores) > 0:
++                    keep.update(i for i in sorted(range(len(table)), key=scores.__getitem__, reverse=True)[:3] if scores[i])
++            if keep:
++                e["text"] = "\n".join("■ " + table[i].removeprefix("■ ") for i in sorted(keep))
++        lines = e["text"].splitlines()
++        for index, line in enumerate(lines):
++            if len(line) >= 35 and re.match(r"^각주\s+\d+\s*:", line):
++                first_ref = prior_notes.setdefault(line, e["ref"])
++                if first_ref != e["ref"]:
++                    lines[index] = line.partition(":")[0] + f": [{first_ref}]의 같은 각주"
++        e["text"] = "\n".join(lines)
+         if os.getenv("TOK_TEXT_CLEAN") == "1":
+             e["text"] = _clean_text(e["text"])
+         if (os.getenv("TOK_LINE_FILTER") == "1" and e["ref"] >= int(os.getenv("TOK_LINE_FILTER_FROM", "3"))
+@@ -462,6 +493,8 @@
+         scope = None
+     from app import heavy as _heavy
+     source_chunks = chunks[:scope["context_limit"] if scope else (int(os.getenv("HEAVY_CTX", "40")) if _heavy.enabled() else int(os.getenv("TOK_TOP", "5")))]
++    if not scope and not service and not _heavy.enabled() and len(_NUMBERED.findall(question)) >= 2:
++        source_chunks = source_chunks[:5]
+     if source_chunks and source_chunks[0].get("package_contents") and not scope and not service:
+         # 포장 상태는 개봉 전 구성품 목록으로 판단한다. 교체·사용 단계는 다른 시점의 근거다.
+         source_chunks = source_chunks[:1]
+@@ -583,11 +616,12 @@
+         instructions += _heavy.REASON_RULES
+     if products and os.getenv("TOK_TEXT_EXCERPTS") == "1":
+         instructions += "\n발췌 머리말에 models가 없으면 질문의 모든 모델에 적용된다."
++    if _NUMBERED.search(question) and not service:
++        instructions += "\n번호별로 묻는 조건·예외·단위를 확인하고, 발췌의 전제를 결합해 판정이나 계산 결과까지 간결하게 답한다."
+     if os.getenv("TOK_CONCL") == "1" and len(products or []) > 1:
+-        instructions += ("\n여러 모델을 비교하거나 예·아니요 판단을 묻는 질문이면 모델별 part에 더해 model을 빈 문자열로 둔 "
+-                         "결론 part 하나를 만들어 비교·판단 결과를 한 문장으로 쓰고, refs에는 그 결론의 근거 발췌문을 모두 넣는다.")
++        instructions += "\n모델별 사실을 반복하지 않는다. 비교·선택·계산 결과가 따로 필요하면 빈 model에 결론과 그 근거 refs를 한 번만 쓴다."
+         if not service:
+-            instructions += "\n모든 질문 모델에 동일한 사실이고 각 ref가 모든 모델에 적용되면 model을 '공통'으로 한 번만 답한다. 값·조건이 다른 모델은 따로 답한다."
++            instructions += "\n동일 사실은 model에 적용 기종을 쉼표로 묶어 한 번만 답한다. 모두에 해당하면 '공통'. 인용은 그 묶음 전체에 적용되어야 한다."
+     if os.getenv("TOK_G1", "1") == "1" and (os.getenv("TOK_G1_COND") != "1" or _MULTI_ITEM.search(question)
+                                             or len(products or []) > 1):
+         # TOK_G1_COND=1: '여러 항목을 빠짐없이' 규칙은 여러 항목·모델을 묻는 질문에만
+@@ -747,20 +781,25 @@
+         shared = not service and product == "공통" and len(remaining) > 1 and remaining == products
+         # 정확도 우선: 질문에 모델명이 없고 '대상 10종 중 어느 모델'을 물으면 생성이 찾은 모델 이름의 part를 살린다
+         named = _heavy.enabled() and bool(product) and product not in (products or []) and product in _heavy.TARGETS
+-        if (product not in (remaining or [""]) and not conclusion and not named and not shared) or not answer or not refs:
++        group = [p.strip() for p in product.split(",")] if not service and "," in product else []
++        if group and (len(set(group)) != len(group) or not set(group).issubset(remaining)):
++            continue
++        if (product not in (remaining or [""]) and not conclusion and not named and not shared and not group) or not answer or not refs:
+             continue
+         if any(type(i) is not int or not 1 <= i <= len(context) for i in refs):
+             continue
+         if len(flow) == 1 and len(source_chunks) == 1 and refs == [1] and not additional:
+             answer = _render_connection_flow(question, flow[0], answer)
+         sources = [context[i-1] for i in refs]
++        if group and any(not set(group).issubset(c["applicable_models"]) or c.get("exclusion_claim") for c in sources):
++            continue
+         if service:
+             # PDF 줄바꿈은 허용하지만 원문에 없는 정책이나 부정 표현은 반환하지 않는다.
+             if len(sources) != 1 or _quote_key(answer) not in _quote_key(excerpts[refs[0] - 1]["text"]):
+                 continue
+         if shared and any(not set(products).issubset(c["applicable_models"]) or c.get("exclusion_claim") for c in sources):
+             continue
+-        if product and not shared and not _heavy.enabled() and any(product not in c["applicable_models"] for c in sources):
++        if product and not shared and not group and not _heavy.enabled() and any(product not in c["applicable_models"] for c in sources):
+             continue
+         if conclusion:
+             answers.insert(0, answer)
+@@ -778,6 +817,7 @@
+             else:
+                 cited.append(source)
+         supported.add(product)
++        supported.update(group)
+         if shared:
+             supported.update(products)
+     checked = check_citations(products, cited, retrieved_ids=ids, exclusions=negative_refs,
+--- a/app/page_hints.py
++++ b/app/page_hints.py
+@@ -31,6 +31,6 @@
+                         -ranks.get(c["chunk_id"],1000))
+             row=max(options,key=score)
+             chosen[row["chunk_id"]]=row
+-            if len(chosen)==5:
++            if len(chosen)==8:
+                 return list(chosen.values())
+     return list(chosen.values())
+--- a/app/products.py
++++ b/app/products.py
+@@ -110,6 +110,11 @@
+         bucket = out.products if code in reg["targets"] else out.out_of_scope
+         if code not in bucket:
+             bucket.append(code)
++    family = re.search(r"(잉크젯|레이저)\s*(?:모델\s*)?5\s*종", question)
++    if family and not out.products and not out.out_of_scope:
++        for doc in reg["documents"].values():
++            if family[1] in doc["label"]:
++                out.products.extend(doc["targets"])
+     for code in out.products:
+         doc = reg["doc_of"][code]
+         if doc not in out.documents:

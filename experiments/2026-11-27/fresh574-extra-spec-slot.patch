@@ -1,0 +1,16 @@
+--- a/app/model_groups.py
++++ b/app/model_groups.py
+@@ -194,8 +194,12 @@
+                 score = (len(overlap), len(overlap)/max(1,len(set(tokenize(title)))))
+                 if doc not in specs or score > specs[doc][0]:
+                     specs[doc] = score, row
+-    for row in chain(first, representatives, (v[1] for v in specs.values()), original, rest):
++    for row in chain(first, representatives, original, rest):
+         by_id.setdefault(row["chunk_id"],row)
+         if len(by_id)>=15:
+             break
++    for _, row in sorted(specs.values(), key=lambda item: item[0], reverse=True):
++        if row["chunk_id"] not in by_id:
++            by_id[row["chunk_id"]] = row
++            break
+     return list(by_id.values())

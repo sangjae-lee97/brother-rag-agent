@@ -1,0 +1,160 @@
+--- a/app/document_reader.py
++++ b/app/document_reader.py
+@@ -76,7 +76,7 @@
+         "additionalProperties":False}}},"required":["facts"],"additionalProperties":False}}
+ 
+ 
+-def read_rows(question, products, rows, model, calls, timeout, *, compare_groups=False, coverage=None):
++def read_rows(question, products, rows, model, calls, timeout, *, compare_groups=False, coverage=None, pages=()):
+     lines = []
+     previous_header = None
+     aliases = {p:str(i) for i,p in enumerate(products,1)} if compare_groups else {}
+@@ -89,7 +89,7 @@
+         else:
+             names = ",".join(row["applicable_models"])
+         text = row.get("quote_text") or row["text"]
+-        if compare_groups:
++        if compare_groups and (row["document_type"],row["pdf_page"]) not in pages:
+             from app.model_groups import compact_proof
+             text = compact_proof(text, question)
+         if row.get("content_type") == "spec_row":
+@@ -113,7 +113,9 @@
+             "(inline_model_block), including all matching blocks of the same section. Scope from section_model_list or "
+             "a grouped spec row applies to that feature. Distinguish explicit exclusions, document scope and support. "
+             "For intersections or differences compare each condition separately, give the resulting group once. "
+-            "Use the table's actual option labels. Prefer concise numbered answers over repeating one paragraph per model.")
++            "Keep each manual's limits and exception with its own model. For a comparison or calculation, "
++            "apply all the conditions to each subject before giving the result. When only a derived quantity is requested, "
++            "background values alone do not answer it. Use the original option labels. State each result once.")
+     payload = {"question":question,"models":products,"rows":"\n".join(lines)}
+     if coverage:
+         payload["브로슈어별 사양표 수록 기종"] = coverage
+--- a/app/generation.py
++++ b/app/generation.py
+@@ -11,7 +11,8 @@
+ from app.spec_review import review_specs
+ from app.table_context import compact_table, message_rows
+ from app.document_reader import read_rows, requested_type, retrieve_rows
+-from app.model_groups import family_models, group_rows, cited_pages
++from app.model_groups import family_models, group_rows, cited_pages, paired_rows
++from app.products import document_of
+ 
+ NO_EVIDENCE = "제공된 설명서에서 질문을 뒷받침하는 근거를 찾지 못했습니다."
+ # 서비스 정책을 연상시키는 표현은 근거 확인 방식을 고르는 데만 사용한다.
+@@ -81,7 +82,7 @@
+     "Use explicit facts and calculations from them. Keep original button names, menu paths, units, inequalities, "
+     "exceptions and procedure order. For each independently supported fact give its model, answer and direct refs. "
+     "Keep conditions with their action. Use terse Korean; omit source commentary and repeated premises. "
+-    "No evidence: empty parts. No specified model: empty model.")
++    "Return empty parts if no requested fact is established. Related specs alone are insufficient. No specified model: empty model.")
+ G1_SHORT = ("\n여러 항목(값·단위·조건·모델별 값·위치·메뉴 경로·절차·선택지)을 물으면 먼저 항목을 모두 정하고, "
+             "근거 있는 항목은 빠짐없이 각각 답한다(여러 절차·설정 위치 포함). 발췌에 더 구체적인 표현이 있으면 그 표현을 쓴다.")
+ 
+@@ -472,11 +473,19 @@
+     group = family_models(question)
+     pages = cited_pages(question) if not doc_type else set()
+     multi_document = products and len({typ for typ,_ in pages}) > 1
+-    if verify_specs and (group or multi_document):
++    requested_manual = re.search(r"설명서|매뉴얼",question)
++    short_type = ("brochure" if "브로슈어" in question else
++                  "quick_setup_guide" if re.search(r"빠른\s*설정\s*가이드|QSG",question,re.I) else None)
++    paired = not doc_type and products and (
++        (len({document_of(p) for p in products})>1 and len(question)>=100) or (requested_manual and short_type))
++    if verify_specs and (group or multi_document or paired):
+         from app import retrieval
+         subjects = group or products
+         corpus = _siblings_index()
+-        rows = group_rows(question, subjects, corpus, retrieval._bm25(), chunks, pages)
++        if group or multi_document:
++            rows = group_rows(question, subjects, corpus, retrieval._bm25(), chunks, pages)
++        else:
++            rows = paired_rows(question, subjects, corpus, retrieval._bm25(), chunks, short_type)
+         if rows:
+             ids[:] = [r["chunk_id"] for r in rows]
+             coverage = {}
+@@ -485,7 +494,7 @@
+                     if row.get("applicability_basis")=="brochure_column":
+                         coverage.setdefault(row["document_id"],set()).update(row["applicable_models"])
+             answer, evidence = read_rows(question, subjects, rows, model, calls, timeout, compare_groups=True,
+-                                         coverage={doc:sorted(ms) for doc,ms in coverage.items()})
++                                         coverage={doc:sorted(ms) for doc,ms in coverage.items()}, pages=pages)
+             if answer and evidence:
+                 response.update(answer=answer, abstained=False, evidence=evidence)
+                 result["status"] = "OK"
+@@ -806,7 +815,7 @@
+         if got["enough"] and got["parts"]:
+             parts = got["parts"]
+     if parts is None:
+-        lookup = (not service and "②" in question and question.count("[") >= 2 and
++        lookup = (not service and question.count("[") >= 2 and re.search(r"②|각각|차이|비교", question) and
+                   re.search(r"메뉴|버튼|화면|설정",question) and not re.search(r"계산|합산|총합",question))
+         parts = (structured_response(model, instructions, _compact_inputs(inputs), FORMAT, kind="generation",
+                                      calls=calls, timeout=max(0.1, timeout - (monotonic() - started)),
+--- a/app/model_groups.py
++++ b/app/model_groups.py
+@@ -5,7 +5,7 @@
+ 
+ from app.bm25 import tokenize
+ from app.page_hints import DOCS, PAGES
+-from app.products import all_targets, registry
++from app.products import all_targets, document_of, registry
+ 
+ 
+ def family_models(question):
+@@ -119,3 +119,56 @@
+         if row["chunk_id"] in pool:
+             add(pool[row["chunk_id"]])
+     return list(selected.values())
++
++
++def paired_rows(question, products, corpus, index, initial, short_type=None):
++    """Search each relevant manual for each requested fact before combining evidence."""
++    from app.document_reader import retrieve_rows
++    from app.item_select import items_dir, load
++    from os import getenv
++
++    docs = list(dict.fromkeys(document_of(p) for p in products if document_of(p)))
++    wanted = set(products)
++    buckets = []
++    by_id = {}
++    if short_type:
++        short_rows = retrieve_rows(question, products, short_type, corpus.values(), initial)
++        for r in short_rows[:4]:
++            by_id[r["chunk_id"]] = r
++    initial_ids = [r["chunk_id"] for r in initial]
++    item_data = load(items_dir()) if getenv("TOK_ITEM_DIR") else None
++    cues = facets(question)
++    for cue in cues[:8]:
++        for doc in docs:
++            scores = defaultdict(float)
++            direct = index.search(cue, documents=[doc], k=32)
++            for h in direct:
++                cid = h["chunk_id"]
++                if wanted.intersection(corpus[cid]["applicable_models"]):
++                    scores[cid] += 1 / (3+h["rank"])
++            if item_data:
++                items, item_index = item_data
++                ranked = {}
++                for hit in item_index.search(cue, documents=[doc], k=24):
++                    item=items[hit["chunk_id"]]
++                    if wanted.intersection(item["models"]):
++                        ranked.setdefault(item["chunk_id"],len(ranked)+1)
++                for cid,rank in ranked.items():
++                    if cid in corpus:
++                        scores[cid] += 1 / (3+rank)
++            for n,cid in enumerate(initial_ids[:8]):
++                if cid in scores:
++                    scores[cid] += 0.3 / (3+n)
++            buckets.append(sorted(scores,key=scores.get,reverse=True)[:6])
++    # Preserve the strongest original match from each manual, including a qualified spec row.
++    for doc in docs:
++        first = next((r for r in initial if r["document_id"]==doc and wanted.intersection(r["applicable_models"])), None)
++        if first:
++            by_id.setdefault(first["chunk_id"],first)
++    for level in zip_longest(*buckets):
++        for cid in level:
++            if cid:
++                by_id.setdefault(cid,corpus[cid])
++                if len(by_id)>=15:
++                    return list(by_id.values())
++    return list(by_id.values())

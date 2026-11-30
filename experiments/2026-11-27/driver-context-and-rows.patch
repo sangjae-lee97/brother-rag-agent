@@ -1,0 +1,271 @@
+diff --git a/app/config.py b/app/config.py
+--- a/app/config.py
++++ b/app/config.py
+@@ -67,6 +67,7 @@
+ REWRITE = os.getenv("REWRITE", "1") == "1"
+ 
+ PIPELINE_CONFIG = {
++    "exact_source_rows": os.getenv("EXACT_SOURCE_ROWS", "0") == "1",
+     "mode": os.getenv("PIPELINE_MODE", "hybrid"),
+     "k": 5,
+     "model": OPENAI_MODEL,
+diff --git a/app/scope.py b/app/scope.py
+--- a/app/scope.py
++++ b/app/scope.py
+@@ -121,6 +121,11 @@
+             rows.append(("양면 인쇄 용지", "자동양면인쇄.*용지(크기|종류|유형)"))
+         return rows
+     if re.search("운영체제|windows|macos|리눅스|윈도우|맥os|크롬os", q):
++        # An application or driver on Windows identifies the setting of the task.
++        # Keep the OS table when the question also asks for compatibility.
++        if (re.search(r"(?:windows|윈도우)(?:용|의)?(?:프린터|스캐너|스캔|인쇄)?(?:프로그램|드라이버|응용프로그램)", q)
++                and not re.search(r"운영체제|호환|지원|요구사항|시스템요구|최소사양|버전|(?:windows|윈도우)[0-9]|macos|맥os|linux|리눅스|chromeos|크롬os", q)):
++            return []
+         platforms = (("Windows", "windows", "windows|윈도우"), ("macOS", "mac", "mac|맥"),
+                      ("Chrome OS", "chromeos", "chrome|크롬"), ("Linux", "linux", "linux|리눅스"))
+         chosen = [v for v in platforms if re.search(v[2], q)] or platforms
+diff --git a/app/generation.py b/app/generation.py
+--- a/app/generation.py
++++ b/app/generation.py
+@@ -3,7 +3,9 @@
+ """상위 근거 원문으로 답변을 만들고 인용을 검색 결과와 대조한다."""
+ import re
+ from time import monotonic
++from app import config
+ from app.citations import check_citations
++from app.exact_rows import exact_rows
+ from app.model_response import structured_response
+ from app.rerank import missing_evidence
+ from app.spec_review import review_specs
+@@ -444,6 +446,12 @@
+     ids = [c["chunk_id"] for c in chunks]
+     response = {"answer": NO_EVIDENCE, "abstained": True, "evidence": [], "retrieved_chunk_ids": ids}
+     result = {"response": response, "status": "NO_EVIDENCE", "calls": calls, "error": None}
++    if verify_specs and config.PIPELINE_CONFIG["exact_source_rows"]:
++        matched = exact_rows(question, products, chunks)
++        if matched:
++            response.update(answer=matched[0], abstained=False, evidence=matched[1])
++            result["status"] = "OK"
++            return result
+     service = verify_specs and SERVICE_TERMS.search(question)
+     if service:
+         # 모델 제외나 표 행이 서비스 제공 여부까지 자동으로 답하지 않도록 한다.
+diff --git a/app/exact_rows.py b/app/exact_rows.py
+new file mode 100644
+--- /dev/null
++++ b/app/exact_rows.py
+@@ -0,0 +1,111 @@
++"""Answer an unambiguous field request from literal rows in the current retrieval."""
++
++import re
++from app.citations import check_citations
++
++MODEL = re.compile(r"(?:MFC|DCP|HL)-[A-Z0-9]+", re.I)
++PARTICLES = r"(?:[\s,?.·]|은|는|이|가|을|를|에|의|와|과|및|각각|모델별로|기종별로|모델|에서|얼마|몇|개|곳|알려주세요|알려줘|인가요|입니까|되나요|입니다|인가|어떤|무엇)+"
++CONFIG_WORDS = r"(?:[\s,?.·]|paperport|같은|windows|윈도우|프로그램|응용|환경|twain|드라이버|스캔|이미지|문서|유형|옵션|프리셋|모드|했을|때|할|선택하면|선택할|고르면|해상도|컬러설정|색상설정|어떤|적용되나요|적용됩니까|무엇인가요|알려주세요|에서|으로|로|를|을|이|가|는|은|와|과|의|및|에)+"
++SCALARS = (
++    (
++        r"메모리(?:용량)?",
++        r"(?:기본|표준)?메모리(?:용량)?",
++        "표준 메모리 용량은",
++        re.compile(r"일반 사양 > 메모리 용량(?: > 표준)?"),
++        re.compile(r"\d+\s*MB", re.I),
++    ),
++    (
++        r"동보전송",
++        r"(?:팩스)?동보전송최대(?:위치|수신처)수",
++        "팩스 동보 전송 최대 위치 수는",
++        re.compile(r"팩스 사양 > 동보 전송"),
++        re.compile(r"\d+\s*위치"),
++    ),
++)
++
++
++def exact_rows(question, products, chunks):
++    explicit = {m.upper() for m in MODEL.findall(question)}
++    if not explicit or explicit != set(products):
++        return
++    text = re.sub(r"\s+", "", MODEL.sub(" ", question)).lower()
++    preset = None
++    for trigger, property_pattern, label, title, value_pattern in SCALARS:
++        if re.search(trigger, text):
++            remainder, count = re.subn(property_pattern, "", text)
++            if count != 1 or (remainder and not re.fullmatch(PARTICLES, remainder)):
++                return
++            break
++    else:
++        # A shared driver chapter also lists the print-only HL family in its metadata.
++        if not all(product.startswith(("MFC-", "DCP-")) for product in products):
++            return
++        quoted = re.findall(r"""["“'‘\[]([^"”'’\]]{1,16})["”'’\]]""", text)
++        if (
++            len(quoted) != 1
++            or "twain" not in text
++            or not re.search("windows|윈도우", text)
++            or "해상도" not in text
++            or not re.search(r"(?:컬러|색상)설정", text)
++        ):
++            return
++        token = quoted[0]
++        remainder = re.sub(
++            r"""["“'‘\[]""" + re.escape(token) + r"""["”'’\]]""", "", text
++        )
++        if not re.fullmatch(CONFIG_WORDS, remainder):
++            return
++        preset = re.compile(
++            r"^■ 스캔\(이미지 유형\): "
++            + re.escape(token)
++            + r" / [^\n/]+ / 해상도: ([^/\n]+) / 컬러 설정: ([^/\n]+)$",
++            re.I | re.M,
++        )
++
++    cited = []
++    answers = []
++    for product in products:
++        hits = {}
++        for row in chunks:
++            if product not in (row.get("applicable_models") or []) or product in (
++                row.get("not_applicable_models") or []
++            ):
++                continue
++            quote = row.get("quote_text") or ""
++            if preset:
++                if row.get(
++                    "title"
++                ) != "TWAIN 드라이버 설정(Windows)" or not preset.search(quote):
++                    continue
++            elif row.get("content_type") != "spec_row" or not title.fullmatch(
++                row.get("title") or ""
++            ):
++                continue
++            if (
++                row.get("footnote_ids")
++                or row.get("unresolved_footnotes")
++                or row.get("footnote_pages")
++            ):
++                return
++            if preset:
++                for dpi, color in preset.findall(quote):
++                    hits.setdefault(
++                        f"{token} 모드에서는 해상도가 {dpi.strip()}이고 컬러 설정은 {color.strip()}입니다.",
++                        row,
++                    )
++            else:
++                value = quote.partition("값:")[2].strip()
++                if value_pattern.fullmatch(value):
++                    hits.setdefault(f"{label} {value}입니다.", row)
++                else:
++                    return
++        if len(hits) != 1:
++            return
++        sentence, row = next(iter(hits.items()))
++        cited.append(row)
++        answers.append(f"{product}의 {sentence}")
++    checked = check_citations(
++        products, cited, retrieved_ids={r["chunk_id"] for r in chunks}
++    )
++    if not checked.dropped and not checked.uncovered and checked.evidence:
++        return "\n".join(answers), checked.evidence
+diff --git a/tests/test_exact_rows.py b/tests/test_exact_rows.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_exact_rows.py
+@@ -0,0 +1,98 @@
++from fastapi.testclient import TestClient
++import pytest
++
++from app import config, generation, main, pipeline
++from app.exact_rows import exact_rows
++from app.scope import requested_rows
++
++MODEL = "MFC-L2805DW"
++QUESTION = f"{MODEL}의 표준 메모리 용량은 얼마인가요?"
++ROW = dict(
++    chunk_id="m#p9#01",
++    document_id="m",
++    pdf_page=9,
++    applicable_models=[MODEL],
++    title="일반 사양 > 메모리 용량 > 표준",
++    content_type="spec_row",
++    quote_text="항목: 표준 메모리 용량\n값: 768 MB",
++)
++
++
++def test_invoke_uses_retrieved_value_and_reports_actual_usage(monkeypatch, tmp_path):
++    monkeypatch.setitem(config.PIPELINE_CONFIG, "exact_source_rows", True)
++    monkeypatch.setenv("HEAVY", "0")
++    monkeypatch.setattr(config, "RUNS_DIR", str(tmp_path))
++    monkeypatch.setitem(config.PIPELINE_CONFIG, "mode", "hybrid")
++    monkeypatch.setitem(config.PIPELINE_CONFIG, "scope_completion", False)
++    monkeypatch.setattr(pipeline, "retrieve", lambda *args, **kwargs: [ROW])
++    monkeypatch.setattr(
++        generation,
++        "structured_response",
++        lambda *args, **kwargs: pytest.fail("unexpected model call"),
++    )
++    reply = TestClient(main.app).post(
++        "/agent/invoke", json={"question": QUESTION, "request_id": "source-row"}
++    )
++    assert reply.status_code == 200
++    result = reply.json()
++    assert "768 MB" in result["answer"] and not result["abstained"]
++    assert [(e["document_id"], e["pdf_page"]) for e in result["evidence"]] == [("m", 9)]
++    assert result["usage"]["total_tokens"] == 0 and not result["usage"]["cache_hit"]
++
++
++@pytest.mark.parametrize(
++    "rows",
++    [
++        [],
++        [dict(ROW, applicable_models=[])],
++        [dict(ROW, not_applicable_models=[MODEL])],
++        [dict(ROW, footnote_ids=["note"])],
++        [ROW, dict(ROW, chunk_id="m#p9#02", footnote_ids=["note"])],
++        [dict(ROW, unresolved_footnotes=["note"])],
++        [ROW, dict(ROW, chunk_id="m#p9#02", quote_text="값: 640 MB")],
++    ],
++)
++def test_incomplete_or_conflicting_rows_fall_back(rows):
++    assert exact_rows(QUESTION, [MODEL], rows) is None
++
++
++@pytest.mark.parametrize(
++    "q",
++    [
++        f"{MODEL}의 최대 업그레이드 메모리 용량은 얼마인가요?",
++        f"{MODEL} 메모리 용량과 가격은 각각 얼마인가요?",
++        f"{MODEL} 메모리 용량이 512 MB인가요?",
++        f"{MODEL} DCP-T001DW의 메모리 용량은 각각 얼마인가요?",
++        f"{MODEL} 메모리 용량은 브로슈어 기준 얼마인가요?",
++    ],
++)
++def test_additional_conditions_are_preserved(q):
++    assert exact_rows(q, [MODEL], [ROW]) is None
++
++
++def test_scan_preset_reads_the_selected_line():
++    row = dict(
++        ROW,
++        title="TWAIN 드라이버 설정(Windows)",
++        content_type="text",
++        applicable_models=[MODEL, "HL-L2464DW"],
++        quote_text="■ 스캔(이미지 유형): 예시 / 문서 시험 / 해상도: 144 x 144dpi / 컬러 설정: 회색",
++    )
++    q = f'{MODEL} Windows TWAIN 스캔 유형을 "예시"로 선택하면 해상도와 컬러 설정은 무엇인가요?'
++    assert "144 x 144dpi" in exact_rows(q, [MODEL], [row])[0]
++    assert exact_rows(q.replace("Windows ", ""), [MODEL], [row]) is None
++    assert exact_rows(q.replace("예시", "임의"), [MODEL], [row]) is None
++    assert exact_rows(q.replace(MODEL, "HL-L2464DW"), ["HL-L2464DW"], [row]) is None
++    assert exact_rows(q + " 파일 형식은?", [MODEL], [row]) is None
++
++
++def test_windows_context_and_platform_requirements_are_distinct():
++    assert not requested_rows("Windows 프린터 드라이버에서 글자 워터마크의 투명도는?")
++    assert any(
++        label == "Windows"
++        for label, _ in requested_rows("Windows 프린터 드라이버의 최소 사양은?")
++    )
++    assert any(
++        label == "Windows"
++        for label, _ in requested_rows("Windows 프로그램과 호환되는 운영체제 버전은?")
++    )

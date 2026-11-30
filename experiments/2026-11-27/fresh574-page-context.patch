@@ -1,0 +1,137 @@
+diff --git a/app/generation.py b/app/generation.py
+--- a/app/generation.py
++++ b/app/generation.py
+@@ -367,6 +367,8 @@
+         hit = [m for m in e["models"] if m in want]
+         if hit:
+             e["models"] = hit
++            if os.getenv("TOK_TEXT_EXCERPTS") == "1" and set(hit) == want:
++                del e["models"]
+         if not e.get("title") or e["text"].startswith(e["title"]):
+             e.pop("title", None)
+         if os.getenv("TOK_TEXT_CLEAN") == "1":
+@@ -396,7 +398,9 @@
+ 
+ def _excerpt_block(e):
+     """[ref] models=… | 제목 + 줄바꿈 + 본문. JSON 키·따옴표·이스케이프 반복을 없앤다."""
+-    head = [f"[{e['ref']}]", "models=" + ",".join(e.get("models") or [])]
++    head = [f"[{e['ref']}]"]
++    if "models" in e:
++        head.append("models=" + ",".join(e["models"] or []))
+     for k, v in e.items():
+         if k not in ("ref", "models", "title", "text"):
+             head.append(f"{k}=" + (",".join(map(str, v)) if isinstance(v, list) else str(v)))
+@@ -540,6 +544,21 @@
+         extra = missing_evidence(question, products, chunks, calls=calls, timeout=timeout)
+         source_chunks += extra
+     # 제외 모델에는 다른 모델의 절차·수치·각주 대신 적용 범위만 제공한다.
++    from app.page_hints import PAGES, cited_rows
++    if not service and not scope and PAGES.search(question):
++        hints = cited_rows(question, products, source_chunks, _siblings_index().values())
++        if hints:
++            budget = len(source_chunks)
++            combined = {c["chunk_id"]: c for c in hints}
++            for c in source_chunks:
++                combined.setdefault(c["chunk_id"], c)
++            source_chunks = list(combined.values())[:max(budget, len(hints))]
++            extra_ids = [c["chunk_id"] for c in hints if c["chunk_id"] not in ids]
++            if extra_ids:
++                protected = {c["chunk_id"] for c in source_chunks}
++                removable = [cid for cid in reversed(ids) if cid not in protected]
++                drop = set(removable[:max(0,len(ids)+len(extra_ids)-20)])
++                ids[:] = ([cid for cid in ids if cid not in drop] + extra_ids)[:20]
+     context = _split_footnotes([
+         dict(c, quote_text=c["exclusion_claim"], applicable_models=products, footnote_pages=[])
+         if not service and c.get("exclusion_claim") and len(products) == 1 and products[0] in c["not_applicable_models"]
+@@ -562,9 +581,13 @@
+                          "refs에는 전제가 실린 발췌문을 모두 넣는다. 전제 중 발췌문에 없는 것이 있으면 그 부분만 확인할 수 없다고 밝힌다.")
+     if _heavy.enabled():
+         instructions += _heavy.REASON_RULES
++    if products and os.getenv("TOK_TEXT_EXCERPTS") == "1":
++        instructions += "\n발췌 머리말에 models가 없으면 질문의 모든 모델에 적용된다."
+     if os.getenv("TOK_CONCL") == "1" and len(products or []) > 1:
+         instructions += ("\n여러 모델을 비교하거나 예·아니요 판단을 묻는 질문이면 모델별 part에 더해 model을 빈 문자열로 둔 "
+                          "결론 part 하나를 만들어 비교·판단 결과를 한 문장으로 쓰고, refs에는 그 결론의 근거 발췌문을 모두 넣는다.")
++        if not service:
++            instructions += "\n모든 질문 모델에 동일한 사실이고 각 ref가 모든 모델에 적용되면 model을 '공통'으로 한 번만 답한다. 값·조건이 다른 모델은 따로 답한다."
+     if os.getenv("TOK_G1", "1") == "1" and (os.getenv("TOK_G1_COND") != "1" or _MULTI_ITEM.search(question)
+                                             or len(products or []) > 1):
+         # TOK_G1_COND=1: '여러 항목을 빠짐없이' 규칙은 여러 항목·모델을 묻는 질문에만
+@@ -721,9 +744,10 @@
+     for part in parts:
+         product, answer, refs = part["model"], part["answer"].strip(), part["refs"]
+         conclusion = (os.getenv("TOK_CONCL") == "1" and product == "" and len(products or []) > 1)
++        shared = not service and product == "공통" and len(remaining) > 1 and remaining == products
+         # 정확도 우선: 질문에 모델명이 없고 '대상 10종 중 어느 모델'을 물으면 생성이 찾은 모델 이름의 part를 살린다
+         named = _heavy.enabled() and bool(product) and product not in (products or []) and product in _heavy.TARGETS
+-        if (product not in (remaining or [""]) and not conclusion and not named) or not answer or not refs:
++        if (product not in (remaining or [""]) and not conclusion and not named and not shared) or not answer or not refs:
+             continue
+         if any(type(i) is not int or not 1 <= i <= len(context) for i in refs):
+             continue
+@@ -734,10 +758,14 @@
+             # PDF 줄바꿈은 허용하지만 원문에 없는 정책이나 부정 표현은 반환하지 않는다.
+             if len(sources) != 1 or _quote_key(answer) not in _quote_key(excerpts[refs[0] - 1]["text"]):
+                 continue
+-        if product and not _heavy.enabled() and any(product not in c["applicable_models"] for c in sources):
++        if shared and any(not set(products).issubset(c["applicable_models"]) or c.get("exclusion_claim") for c in sources):
++            continue
++        if product and not shared and not _heavy.enabled() and any(product not in c["applicable_models"] for c in sources):
+             continue
+         if conclusion:
+             answers.insert(0, answer)
++        elif shared:
++            answers.append(", ".join(products) + " 공통: " + answer)
+         else:
+             answers.append(f"{product}: {answer}" if len(products) > 1 or (named and not answer.startswith(product)) else answer)
+         for source in sources:
+@@ -750,6 +778,8 @@
+             else:
+                 cited.append(source)
+         supported.add(product)
++        if shared:
++            supported.update(products)
+     checked = check_citations(products, cited, retrieved_ids=ids, exclusions=negative_refs,
+                               used_footnotes=used_footnotes)
+     if checked.evidence:
+diff --git a/app/page_hints.py b/app/page_hints.py
+new file mode 100644
+--- /dev/null
++++ b/app/page_hints.py
+@@ -0,0 +1,36 @@
++"""Resolve explicit, document-qualified PDF pages in the user's question."""
++import re
++from app.bm25 import tokenize
++
++DOCS = {"설명서": "manual", "브로슈어": "brochure", "가이드": "quick_setup_guide"}
++PAGES = re.compile(r"(설명서|브로슈어|가이드)\s*(?:에서\s*)?[(（]?\s*(\d+(?:\s*[·,ㆍ~–-]\s*\d+)*)\s*(?:쪽|페이지)")
++
++def cited_rows(question, products, source, corpus):
++    if not products:
++        return []
++    wanted = set(products)
++    ranks = {c["chunk_id"]: i for i,c in enumerate(source)}
++    chosen = {}
++    terms = set(tokenize(question))
++    for label, group in PAGES.findall(question):
++        pages = set()
++        for piece in re.split(r"[·,ㆍ]", group):
++            bounds = [int(n) for n in re.findall(r"\d+",piece)]
++            if len(bounds)==1:
++                pages.add(bounds[0])
++            elif 0<=bounds[1]-bounds[0]<=4:
++                pages.update(range(bounds[0],bounds[1]+1))
++        for page in sorted(pages):
++            options = [c for c in corpus if c.get("document_type")==DOCS[label] and c["pdf_page"]==page
++                       and wanted.intersection(c.get("applicable_models") or [])]
++            if len({c["document_id"] for c in options})!=1:
++                continue
++            def score(c):
++                body = c.get("quote_text") or c["text"]
++                return (len(terms & set(tokenize(body))) + 2*len(terms & set(tokenize(c.get("title") or ""))),
++                        -ranks.get(c["chunk_id"],1000))
++            row=max(options,key=score)
++            chosen[row["chunk_id"]]=row
++            if len(chosen)==5:
++                return list(chosen.values())
++    return list(chosen.values())

@@ -1,0 +1,68 @@
+--- a/app/document_reader.py
++++ b/app/document_reader.py
+@@ -76,7 +76,7 @@
+         "additionalProperties":False}}},"required":["facts"],"additionalProperties":False}}
+ 
+ 
+-def read_rows(question, products, rows, model, calls, timeout, *, compare_groups=False, coverage=None, pages=()):
++def read_rows(question, products, rows, model, calls, timeout, *, compare_groups=False, coverage=None, pages=(), compact=True):
+     lines = []
+     previous_header = None
+     aliases = {p:str(i) for i,p in enumerate(products,1)} if compare_groups else {}
+@@ -89,7 +89,7 @@
+         else:
+             names = ",".join(row["applicable_models"])
+         text = row.get("quote_text") or row["text"]
+-        if compare_groups and (row["document_type"],row["pdf_page"]) not in pages:
++        if compact and compare_groups and (row["document_type"],row["pdf_page"]) not in pages:
+             from app.model_groups import compact_proof
+             text = compact_proof(text, question)
+         if row.get("content_type") == "spec_row":
+--- a/app/generation.py
++++ b/app/generation.py
+@@ -482,7 +482,8 @@
+         from app import retrieval
+         subjects = group or products
+         corpus = _siblings_index()
+-        if group or multi_document:
++        use_group_rows = bool(group or multi_document)
++        if use_group_rows:
+             rows = group_rows(question, subjects, corpus, retrieval._bm25(), chunks, pages)
+         else:
+             rows = paired_rows(question, subjects, corpus, retrieval._bm25(), chunks, short_type)
+@@ -494,7 +495,8 @@
+                     if row.get("applicability_basis")=="brochure_column":
+                         coverage.setdefault(row["document_id"],set()).update(row["applicable_models"])
+             answer, evidence = read_rows(question, subjects, rows, model, calls, timeout, compare_groups=True,
+-                                         coverage={doc:sorted(ms) for doc,ms in coverage.items()}, pages=pages)
++                                         coverage={doc:sorted(ms) for doc,ms in coverage.items()}, pages=pages,
++                                         compact=use_group_rows)
+             if answer and evidence:
+                 response.update(answer=answer, abstained=False, evidence=evidence)
+                 result["status"] = "OK"
+@@ -815,7 +817,7 @@
+         if got["enough"] and got["parts"]:
+             parts = got["parts"]
+     if parts is None:
+-        lookup = (not service and question.count("[") >= 2 and re.search(r"②|각각|차이|비교", question) and
++        lookup = (not service and "②" in question and question.count("[") >= 2 and
+                   re.search(r"메뉴|버튼|화면|설정",question) and not re.search(r"계산|합산|총합",question))
+         parts = (structured_response(model, instructions, _compact_inputs(inputs), FORMAT, kind="generation",
+                                      calls=calls, timeout=max(0.1, timeout - (monotonic() - started)),
+--- a/app/model_groups.py
++++ b/app/model_groups.py
+@@ -160,11 +160,9 @@
+                 if cid in scores:
+                     scores[cid] += 0.3 / (3+n)
+             buckets.append(sorted(scores,key=scores.get,reverse=True)[:6])
+-    # Preserve the strongest original match from each manual, including a qualified spec row.
+-    for doc in docs:
+-        first = next((r for r in initial if r["document_id"]==doc and wanted.intersection(r["applicable_models"])), None)
+-        if first:
+-            by_id.setdefault(first["chunk_id"],first)
++    for row in initial[:8]:
++        if wanted.intersection(row["applicable_models"]):
++            by_id.setdefault(row["chunk_id"],row)
+     for level in zip_longest(*buckets):
+         for cid in level:
+             if cid:

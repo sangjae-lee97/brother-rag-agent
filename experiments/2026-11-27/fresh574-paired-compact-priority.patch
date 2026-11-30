@@ -1,0 +1,148 @@
+--- a/app/document_reader.py
++++ b/app/document_reader.py
+@@ -76,7 +76,7 @@
+         "additionalProperties":False}}},"required":["facts"],"additionalProperties":False}}
+ 
+ 
+-def read_rows(question, products, rows, model, calls, timeout, *, compare_groups=False, coverage=None, pages=(), compact=True):
++def read_rows(question, products, rows, model, calls, timeout, *, compare_groups=False, coverage=None, pages=(), paired=False):
+     lines = []
+     previous_header = None
+     aliases = {p:str(i) for i,p in enumerate(products,1)} if compare_groups else {}
+@@ -89,9 +89,9 @@
+         else:
+             names = ",".join(row["applicable_models"])
+         text = row.get("quote_text") or row["text"]
+-        if compact and compare_groups and (row["document_type"],row["pdf_page"]) not in pages:
++        if compare_groups and (row["document_type"],row["pdf_page"]) not in pages:
+             from app.model_groups import compact_proof
+-            text = compact_proof(text, question)
++            text = compact_proof(text, question, paired=paired)
+         if row.get("content_type") == "spec_row":
+             text = text.removeprefix("항목: ").replace("\n값: ", " = ", 1)
+         elif not text.startswith(row["title"]):
+--- a/app/generation.py
++++ b/app/generation.py
+@@ -461,7 +461,7 @@
+     return not re.search(r"[가-힣](?:고|며)[,\s]", first[:m.start()])
+ 
+ 
+-def generate(question, products, chunks, model, *, calls=None, timeout=35, scope=None, verify_specs=False, review=True):
++def generate(question, products, chunks, model, *, calls=None, timeout=35, scope=None, verify_specs=False, review=True, search_rows=None):
+     started = monotonic()
+     if model != "gpt-6-luna":
+         raise ValueError("공식 생성 모델은 gpt-6-luna만 사용할 수 있습니다")
+@@ -486,7 +486,7 @@
+         if use_group_rows:
+             rows = group_rows(question, subjects, corpus, retrieval._bm25(), chunks, pages)
+         else:
+-            rows = paired_rows(question, subjects, corpus, retrieval._bm25(), chunks, short_type)
++            rows = paired_rows(question, subjects, corpus, retrieval._bm25(), chunks, short_type, search_rows=search_rows)
+         if rows:
+             ids[:] = [r["chunk_id"] for r in rows]
+             coverage = {}
+@@ -496,7 +496,7 @@
+                         coverage.setdefault(row["document_id"],set()).update(row["applicable_models"])
+             answer, evidence = read_rows(question, subjects, rows, model, calls, timeout, compare_groups=True,
+                                          coverage={doc:sorted(ms) for doc,ms in coverage.items()}, pages=pages,
+-                                         compact=use_group_rows)
++                                         paired=not use_group_rows)
+             if answer and evidence:
+                 response.update(answer=answer, abstained=False, evidence=evidence)
+                 result["status"] = "OK"
+--- a/app/model_groups.py
++++ b/app/model_groups.py
+@@ -1,6 +1,6 @@
+ """Retrieve comparable manual sections for explicitly enumerated model groups."""
+ from collections import defaultdict
+-from itertools import zip_longest
++from itertools import chain, zip_longest
+ import re
+ 
+ from app.bm25 import tokenize
+@@ -37,7 +37,7 @@
+     return list(dict.fromkeys(cues + labels))[:12] or [clean]
+ 
+ 
+-def compact_proof(text, question):
++def compact_proof(text, question, *, paired=False):
+     if len(text) < 475:
+         return text
+     query = set(tokenize(question))
+@@ -47,13 +47,17 @@
+         rows = text[2:].split("\n■ ")
+         if len(rows) < 4:
+             return text
+-        chosen = sorted(range(len(rows)),key=lambda i:score(rows[i]),reverse=True)[:3]
++        chosen = sorted(range(len(rows)),key=lambda i:score(rows[i]),reverse=True)[:5 if paired else 3]
+         return "\n".join("■ " + (r if i in chosen else r.partition(" / ")[0]) for i,r in enumerate(rows))
+     lines = text.splitlines()
+     if len(lines)<5:
+         return text
+-    best = sorted(range(len(lines)),key=lambda i:score(lines[i]),reverse=True)[:3]
++    best = sorted(range(len(lines)),key=lambda i:score(lines[i]),reverse=True)[:5 if paired else 3]
+     keep = {0} | {k for i in best for k in (i-1,i,i+1) if 0<=k<len(lines)}
++    if paired:
++        for i,line in enumerate(lines):
++            if i-1 in keep and line.lstrip().startswith("- "):
++                keep.add(i)
+     return "\n".join(line for i,line in enumerate(lines) if i in keep)
+ 
+ 
+@@ -121,7 +125,7 @@
+     return list(selected.values())
+ 
+ 
+-def paired_rows(question, products, corpus, index, initial, short_type=None):
++def paired_rows(question, products, corpus, index, initial, short_type=None, *, search_rows=None):
+     """Search each relevant manual for each requested fact before combining evidence."""
+     from app.document_reader import retrieve_rows
+     from app.item_select import items_dir, load
+@@ -160,13 +164,13 @@
+                 if cid in scores:
+                     scores[cid] += 0.3 / (3+n)
+             buckets.append(sorted(scores,key=scores.get,reverse=True)[:6])
+-    for row in initial[:8]:
+-        if wanted.intersection(row["applicable_models"]):
+-            by_id.setdefault(row["chunk_id"],row)
+-    for level in zip_longest(*buckets):
+-        for cid in level:
+-            if cid:
+-                by_id.setdefault(cid,corpus[cid])
+-                if len(by_id)>=15:
+-                    return list(by_id.values())
++    levels = zip_longest(*buckets)
++    first = [corpus[cid] for cid in next(levels, ()) if cid]
++    ranked = initial if search_rows is None else search_rows
++    original = (r for r in ranked[:8] if wanted.intersection(r["applicable_models"]))
++    rest = (corpus[cid] for level in levels for cid in level if cid)
++    for row in chain(first, original, rest):
++        by_id.setdefault(row["chunk_id"],row)
++        if len(by_id)>=15:
++            break
+     return list(by_id.values())
+--- a/app/pipeline.py
++++ b/app/pipeline.py
+@@ -43,10 +43,12 @@
+ def _answer(question, mode, started, calls, stages, match, rewritten, info) -> dict:
+     try:
+         chunks = []
++        search_rows = []
+         scope = None
+         if match.products or not match.out_of_scope:
+             chunks = retrieve(rewritten.query, match.products, mode, config.MAX_RETRIEVED_IDS,
+                               calls=calls, stages=stages, original_question=question)
++            search_rows = chunks[:8]
+             if mode == "hybrid" and heavy.enabled() and chunks:
+                 # 정확도 우선(HEAVY=1): 하위 검색어로 문맥을 넓힌다. 범위 보완·절차 묶음 대신 넓은 문맥을 쓴다.
+                 chunks = heavy.gather(question, match.products, chunks, mode, calls=calls, stages=stages)
+@@ -75,7 +77,8 @@
+                                        calls=calls, timeout=min(remaining, 40), scope=scope)
+         else:
+             result = generate(question, match.products, chunks, config.OPENAI_MODEL,
+-                              calls=calls, timeout=min(remaining, 35), scope=scope, verify_specs=mode == "hybrid")
++                              calls=calls, timeout=min(remaining, 35), scope=scope, verify_specs=mode == "hybrid",
++                              search_rows=search_rows)
+         result.pop("_excerpts", None)
+         if match.products and match.out_of_scope and result["status"] == "OK":
+             result["response"]["answer"] += "\n" + ", ".join(match.out_of_scope) + "은 지원 대상 모델 범위 밖입니다."
