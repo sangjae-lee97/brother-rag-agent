@@ -5,11 +5,11 @@ Brother 프린터 설명서의 근거를 찾아 답하고 출처 쪽을 인용�
 ## 11월 30일 발표와 시연
 
 - **[최종 발표자료 · 나조 PDF](docs/presentation/나조-발표자료.pdf)**
-- **[최종 시연 자료 · 나조 흐름도 HTML](docs/presentation/나조-flowchart.html)**
+- **[최종 시연 자료 · 제출 흐름도 v2 (HTML)](docs/flowchart/submission-flow-v2.html)**
 - [발표 대본](docs/presentation/발표-1130-대본.md) · [흐름도 용어집](docs/flowchart/제출별-흐름도-용어집.md) · [시연 대본](docs/flowchart/제출별-흐름도-시연대본.md)
-- 참고용 [발표 검수본 HTML](docs/presentation/발표-1130-사실검수본.html) · [팀 main 최신 흐름도](docs/flowchart/submission-flow-v2.html)
+- 참고용 [발표 검수본 HTML](docs/presentation/발표-1130-사실검수본.html) · [팀 GitHub의 동일한 v2 원본](https://github.com/KANT-2/rag_agent_team_sangjae/blob/main/docs/flowchart/submission-flow-v2.html)
 
-PDF는 GitHub에서 바로 볼 수 있습니다. 인터랙티브 흐름도는 HTML 파일을 내려받아 브라우저에서 열면 됩니다.
+PDF는 GitHub에서 바로 볼 수 있습니다. 흐름도는 위의 **최종 시연 자료**를 선택한 뒤, 파일 화면 오른쪽 위 **Download raw file**로 내려받아 브라우저에서 여세요.
 
 ## 날짜별 실험기록
 
